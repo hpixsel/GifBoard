@@ -1,5 +1,7 @@
 # M0 — czy GIF wkleja się animowany?
 
+**Wynik (2026-12-15): `hdrop` działa — animowany u odbiorcy w Signal i Teams.** Ten ładunek idzie do MVP.
+
 Cel: ustalić, jaki ładunek schowka daje **animowany** GIF u **odbiorcy** w Teams i Signal (potem Discord, Slack, WhatsApp).
 
 ```powershell
