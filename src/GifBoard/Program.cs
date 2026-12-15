@@ -24,13 +24,13 @@ static class Program
 
         var autostart = new ToolStripMenuItem("Uruchamiaj z Windows") { Checked = Autostart, CheckOnClick = true };
         autostart.CheckedChanged += (_, _) => Autostart = autostart.Checked;
-        tray.ContextMenuStrip = new ContextMenuStrip();
-        tray.ContextMenuStrip.Items.Add("Otwórz folder z GIF-ami", null,
-            (_, _) =>
-            {
-                Directory.CreateDirectory(Popup.Folder); // explorer opens Documents for a missing path
-                System.Diagnostics.Process.Start("explorer.exe", $"\"{Popup.Folder}\"");
-            });
+        tray.ContextMenuStrip = new ContextMenuStrip
+        {
+            Renderer = new ToolStripProfessionalRenderer(new Theme.MenuColors()),
+            ForeColor = Theme.Text,
+            Font = new Font("Segoe UI", 9.5f),
+        };
+        tray.ContextMenuStrip.Items.Add("Otwórz folder z GIF-ami", null, (_, _) => Popup.OpenFolder());
         tray.ContextMenuStrip.Items.Add(autostart);
         tray.ContextMenuStrip.Items.Add("Zakończ", null, (_, _) => Application.Exit());
 
