@@ -1,19 +1,21 @@
 using System.Drawing.Drawing2D;
 using static Native;
 
-/// The GIF palette: hidden until the hotkey, then shown at the mouse cursor.
+/// The GIF palette: hidden until the hotkey, then shown at the text caret (or the mouse cursor).
 sealed class Popup : Form
 {
-    public static readonly string Folder =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "GifBoard");
     static readonly string RecentFile = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GifBoard", "recent.txt");
 
-    public static void OpenFolder()
+    public static void OpenFolder(string folder)
     {
-        Directory.CreateDirectory(Folder); // explorer opens Documents for a missing path
-        System.Diagnostics.Process.Start("explorer.exe", $"\"{Folder}\"");
+        // explorer opens Documents for a missing path; a missing drive can't be created, explorer then says so itself
+        try { Directory.CreateDirectory(folder); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        System.Diagnostics.Process.Start("explorer.exe", [folder]); // ArgumentList: "D:\" quoted by hand would escape its own quote
     }
+
+    const int HotkeyId = 1;
+    readonly Settings settings;
 
     // Device-pixel metrics and pixel-sized fonts, rebuilt by ApplyMetrics() for the monitor's DPI.
     // AutoScaleMode.None: we size everything ourselves, so WinForms must not scale on top of it.
@@ -39,9 +41,10 @@ sealed class Popup : Form
     IntPtr target;
     public string Hotkey { get; private set; } = "";
 
-    public Popup(NotifyIcon tray)
+    public Popup(NotifyIcon tray, Settings settings)
     {
         this.tray = tray;
+        this.settings = settings;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
@@ -96,10 +99,11 @@ sealed class Popup : Form
             var it = e.Button == MouseButtons.Left ? HitTile(e.Location) : null;
             if (it != null && it == pressed) { it.Selected = true; Pick(); }
             pressed = null;
+            if (e.Button == MouseButtons.Right && HitTile(e.Location) is { } fav) { ToggleFavourite(fav); search.Focus(); }
         };
         list.MouseMove += (_, e) => SetHot(HitTile(e.Location)?.Index ?? -1);
         list.MouseLeave += (_, _) => SetHot(-1);
-        empty.Click += (_, _) => { if (files.Count == 0) { Hide(); OpenFolder(); } };
+        empty.Click += (_, _) => { if (files.Count == 0) { Hide(); OpenFolder(EmptyFolder); } };
         Deactivate += (_, _) => Hide();
         // Alt+F4 would destroy the window that owns the hotkey: hide instead
         FormClosing += (_, e) => { if (e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); } };
@@ -174,10 +178,36 @@ sealed class Popup : Form
         int round = DWMWCP_ROUND, border = ColorTranslator.ToWin32(Theme.Hover);
         DwmSetWindowAttribute(Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int));
         DwmSetWindowAttribute(Handle, DWMWA_BORDER_COLOR, ref border, sizeof(int));
-        // Win+; / Win+. belong to the emoji panel; avoid Ctrl+Alt+letter (AltGr on Polish layouts).
-        if (RegisterHotKey(Handle, 1, MOD_WIN | MOD_SHIFT | MOD_NOREPEAT, 'G')) Hotkey = "Win+Shift+G";
-        else if (RegisterHotKey(Handle, 1, MOD_CONTROL | MOD_SHIFT | MOD_ALT | MOD_NOREPEAT, 'G')) Hotkey = "Ctrl+Shift+Alt+G";
+        // the saved shortcut, else a fallback that is rarely taken. Check() rejects it as AltGr+Shift+letter in general,
+        // but AltGr+Shift+G types nothing on Polish and most layouts, so it is safe as a hard-coded fallback
+        if (!TrySetHotkey(settings.HotkeyMods, settings.HotkeyKey))
+            TrySetHotkey(MOD_CONTROL | MOD_SHIFT | MOD_ALT, 'G');
     }
+
+    /// Registers the global shortcut, replacing the current one; on failure the current one stays.
+    public bool TrySetHotkey(uint mods, uint vk)
+    {
+        UnregisterHotKey(Handle, HotkeyId);
+        if (RegisterHotKey(Handle, HotkeyId, mods | MOD_NOREPEAT, vk))
+        {
+            (hotkeyMods, hotkeyVk) = (mods, vk);
+            Hotkey = Settings.HotkeyText(mods, vk);
+            return true;
+        }
+        ResumeHotkey(); // restore the old one
+        return false;
+    }
+
+    /// While the hotkey dialog is open, so pressing the current shortcut reaches the dialog instead of opening the palette.
+    public void SuspendHotkey() => UnregisterHotKey(Handle, HotkeyId);
+
+    /// Re-registers the current shortcut; if another app took it meanwhile, Hotkey becomes "" so the tray says so.
+    public void ResumeHotkey()
+    {
+        if (Hotkey != "" && !RegisterHotKey(Handle, HotkeyId, hotkeyMods | MOD_NOREPEAT, hotkeyVk)) Hotkey = "";
+    }
+
+    uint hotkeyMods, hotkeyVk;
 
     protected override void WndProc(ref Message m)
     {
@@ -190,33 +220,67 @@ sealed class Popup : Form
         if (Visible) { Hide(); return; }
         target = GetForegroundWindow();
         // rescan on every open (milliseconds): no watcher to miss folder moves or a deleted root
-        Directory.CreateDirectory(Folder);
-        files = Directory.EnumerateFiles(Folder, "*.gif",
-            // depth cap: a junction pointing at an ancestor would otherwise recurse forever
-            new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, MaxRecursionDepth = 8 }).ToList();
+        // only the default folder is (re)created; a user-added folder on a missing drive is just skipped
+        if (settings.Folders.Contains(Settings.DefaultFolder, StringComparer.OrdinalIgnoreCase))
+            try { Directory.CreateDirectory(Settings.DefaultFolder); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // offline redirected Pictures
+        files = Scan(settings.Folders);
         if (search.TextLength > 0) search.Text = ""; // TextChanged runs Filter()
         else Filter();
-        var p = Cursor.Position;
-        PlaceAt(p);
+        // under the text caret like Win+. does; the mouse cursor when the app exposes no caret
+        var anchor = CaretRect(target) ?? new Rectangle(Cursor.Position, Size.Empty);
+        PlaceAt(anchor);
         Show(); // may resize on a monitor with another DPI (WM_DPICHANGED)...
-        PlaceAt(p); // ...so clamp again with the final size
+        PlaceAt(anchor); // ...so place again with the final size
         Activate(); // allowed: we are handling our own hotkey
         search.Focus();
     }
 
-    void PlaceAt(Point p)
+    /// All GIFs in the given folders (missing folders skipped, overlapping folders counted once).
+    internal static List<string> Scan(IEnumerable<string> folders) => folders
+        .SelectMany(d =>
+        {
+            // one folder vanishing mid-scan (unplugged drive, dropped share) must not hide the others
+            try
+            {
+                return Directory.Exists(d) ? Directory.EnumerateFiles(d, "*.gif",
+                    // depth cap: a junction pointing at an ancestor would otherwise recurse forever
+                    new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, MaxRecursionDepth = 8 }).ToList() : [];
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return []; }
+        })
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .ToList();
+
+    /// Below the anchor, or above it when there is no room below; always inside the anchor's work area.
+    void PlaceAt(Rectangle anchor)
     {
-        var wa = Screen.FromPoint(p).WorkingArea;
+        var wa = Screen.FromRectangle(anchor).WorkingArea;
+        int gapY = anchor.Height > 0 ? Dev(6) : 0;
+        int y = anchor.Bottom + gapY;
+        if (y + Height > wa.Bottom && anchor.Top - gapY - Height >= wa.Top) y = anchor.Top - gapY - Height;
         // Max/Min, not Math.Clamp: a popup bigger than the work area must pin to the top-left, not throw
-        Location = new Point(Math.Max(wa.Left, Math.Min(p.X, wa.Right - Width)), Math.Max(wa.Top, Math.Min(p.Y, wa.Bottom - Height)));
+        Location = new Point(Math.Max(wa.Left, Math.Min(anchor.X, wa.Right - Width)), Math.Max(wa.Top, Math.Min(y, wa.Bottom - Height)));
     }
 
-    /// Filename substring match, recently used first, then alphabetical.
-    internal static List<string> Order(IEnumerable<string> files, IList<string> recent, string query) => files
+    /// Filename substring match; favourites first, then recently used, then alphabetical.
+    internal static List<string> Order(IEnumerable<string> files, IList<string> recent, ICollection<string> favourites, string query) => files
         .Where(f => Path.GetFileNameWithoutExtension(f).Contains(query.Trim(), StringComparison.OrdinalIgnoreCase))
-        .OrderBy(f => recent.IndexOf(f) is var i && i >= 0 ? i : int.MaxValue)
+        .OrderBy(f => favourites.Contains(f, StringComparer.OrdinalIgnoreCase) ? 0 : 1)
+        .ThenBy(f => recent.IndexOf(f) is var i && i >= 0 ? i : int.MaxValue)
         .ThenBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase)
         .ToList();
+
+    /// The folder the empty state names and opens: the first one that exists (a removed drive is no use).
+    string EmptyFolder => settings.Folders.FirstOrDefault(Directory.Exists) ?? settings.Folders[0];
+
+    void ToggleFavourite(ListViewItem it)
+    {
+        var f = (string)it.Tag!;
+        if (settings.Favourites.RemoveAll(x => x.Equals(f, StringComparison.OrdinalIgnoreCase)) == 0) settings.Favourites.Add(f);
+        if (!settings.Save()) tray.ShowBalloonTip(3000, "GifBoard", "Nie udało się zapisać ulubionych.", ToolTipIcon.Warning);
+        // keep the list order stable while the popup is open (no jump under the mouse); it re-sorts on next open
+        list.Invalidate();
+    }
 
     void Filter()
     {
@@ -225,13 +289,13 @@ sealed class Popup : Form
         {
             list.Items.Clear();
             // shortcut: thumbnails decode on the UI thread on first open; move to a background task if big folders lag
-            foreach (var f in Order(files, recent, search.Text))
+            foreach (var f in Order(files, recent, settings.Favourites, search.Text))
                 list.Items.Add(new ListViewItem(Path.GetFileNameWithoutExtension(f), Thumbnail(f)) { Tag = f });
         }
         finally { list.EndUpdate(); } // an unpaired BeginUpdate would blank the grid for good
         SetHot(-1);
         empty.Text = files.Count == 0
-            ? $"Nie masz jeszcze GIF-ów\n\nWrzuć pliki .gif do folderu\n{Folder}\n\nKliknij tutaj, aby go otworzyć"
+            ? $"Nie masz jeszcze GIF-ów\n\nWrzuć pliki .gif do folderu\n{EmptyFolder}\n\nKliknij tutaj, aby go otworzyć"
             : $"Nic nie pasuje do „{search.Text.Trim()}”";
         empty.Cursor = files.Count == 0 ? Cursors.Hand : Cursors.Default;
         // a local flag, not empty.Visible: that reads false while the popup itself is hidden
@@ -322,7 +386,10 @@ sealed class Popup : Form
                 var bytes = File.ReadAllBytes(f);
                 var img = Image.FromStream(new MemoryStream(bytes));
                 preview.Image = img;
-                var rel = Path.GetDirectoryName(Path.GetRelativePath(Folder, f));
+                // subfolder relative to the library folder the file came from
+                var root = settings.Folders.FirstOrDefault(d => f.StartsWith(Path.TrimEndingDirectorySeparator(d).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
+                var rel = root == null ? null : Path.GetDirectoryName(Path.GetRelativePath(root, f));
+                if (settings.Folders.Count > 1 && root != null) rel = Path.Combine(Path.GetFileName(Path.TrimEndingDirectorySeparator(root)) is { Length: > 0 } n ? n : root, rel ?? ""); // D:\ has no name
                 var size = bytes.Length < 1048576 ? $"{Math.Max(1, bytes.Length / 1024)} KB" : $"{bytes.Length / 1048576.0:0.0} MB";
                 captionInfo = $"{img.Width}×{img.Height} · {size}" + (string.IsNullOrEmpty(rel) ? "" : $" · {rel}");
             }
@@ -376,6 +443,7 @@ sealed class Popup : Form
         Theme.KeyHint(g, small, ref x, y, h, "↑↓←→", "wybierz", Dev(5));
         Theme.KeyHint(g, small, ref x, y, h, "Enter", "wklej", Dev(5));
         Theme.KeyHint(g, small, ref x, y, h, "Esc", "zamknij", Dev(5));
+        Theme.KeyHint(g, small, ref x, y, h, "Ctrl+D", "ulubiony", Dev(5));
         // brand mark on the right: gradient dot + name
         var name = "GifBoard";
         var ns = TextRenderer.MeasureText(g, name, bold, Size.Empty, TextFormatFlags.NoPadding);
@@ -406,6 +474,15 @@ sealed class Popup : Form
             TextRenderer.DrawText(g, "", icons, tr, Theme.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         }
 
+        if (settings.Favourites.Contains((string)e.Item.Tag!, StringComparer.OrdinalIgnoreCase)) // star badge in the thumbnail's top-right corner
+        {
+            int d = Dev(22);
+            var badge = new Rectangle(tr.Right - d - Dev(4), tr.Y + Dev(4), d, d);
+            using (var b = new SolidBrush(Color.FromArgb(200, Theme.Bg))) g.FillEllipse(b, badge);
+            TextRenderer.DrawText(g, "", icons, badge, Color.FromArgb(0xFA, 0xCC, 0x15), // FavoriteStarFill
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+
         var lr = new Rectangle(tile.X + Dev(6), tr.Bottom + Dev(6), tile.Width - Dev(12), tile.Bottom - tr.Bottom - Dev(6));
         TextRenderer.DrawText(g, e.Item.Text, small, lr, sel ? Theme.Text : Theme.Muted,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
@@ -432,6 +509,7 @@ sealed class Popup : Form
             case Keys.Down: Select(i + cols); break;
             case Keys.Enter: Pick(); break;
             case Keys.Escape: Hide(); break;
+            case Keys.D when e.Control && list.SelectedItems.Count == 1: ToggleFavourite(list.SelectedItems[0]); break;
             default: return;
         }
         e.Handled = e.SuppressKeyPress = true;
