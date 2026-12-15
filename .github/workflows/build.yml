@@ -12,7 +12,13 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v5
+      # the repo uses SHA-256 object format; actions/checkout inits a SHA-1 repo and can't fetch it
+      - name: Checkout
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin https://github.com/${{ github.repository }}
+          git fetch -q --depth 1 origin ${{ github.ref }}
+          git checkout -q FETCH_HEAD
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 10.0.x

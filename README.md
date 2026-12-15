@@ -5,6 +5,7 @@
 [![build](https://github.com/hpixsel/GifBoard/actions/workflows/build.yml/badge.svg)](https://github.com/hpixsel/GifBoard/actions/workflows/build.yml)
 ![.NET 10](https://img.shields.io/badge/.NET-10-512BD4)
 ![Windows 11](https://img.shields.io/badge/Windows-11-0078D4)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 It works like the Win+. emoji panel, but for your local GIFs. Press a hotkey, pick a GIF, and it pastes animated into the chat you were typing in.
 
@@ -91,3 +92,7 @@ spike/          M0 experiment: which clipboard payload pastes an animated GIF (r
 - Favourites
 - Multiple GIF folders
 - Configurable hotkey
+
+## License
+
+[MIT](LICENSE)
