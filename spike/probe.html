@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<meta charset="utf-8">
+<title>Paste probe</title>
+<style>body{font:14px system-ui;margin:2em} #box{border:2px dashed #888;padding:1em;min-height:4em} pre{background:#f4f4f4;padding:1em;white-space:pre-wrap} img{max-height:150px;border:1px solid #ccc;margin:4px}</style>
+<h1>Paste probe</h1>
+<p>Click the box and press Ctrl+V. Shows what a Chromium app (Teams, Signal, Discord, Slack) receives.</p>
+<div id="box" contenteditable></div>
+<div id="imgs"></div>
+<pre id="log"></pre>
+<script>
+document.getElementById('box').addEventListener('paste', e => {
+  const dt = e.clipboardData, out = [];
+  out.push('types: ' + JSON.stringify([...dt.types]));
+  for (const f of dt.files) {
+    out.push(`file: ${f.name}  type=${f.type}  size=${f.size}`);
+    const img = document.createElement('img');
+    img.src = URL.createObjectURL(f); img.title = f.name; // animates if the bytes are the real GIF
+    document.getElementById('imgs').append(img);
+  }
+  for (const t of dt.types) if (t.startsWith('text/')) out.push(`${t}: ${dt.getData(t).slice(0, 200)}`);
+  document.getElementById('log').textContent = out.join('\n') + '\n---\n' + document.getElementById('log').textContent;
+});
+</script>
